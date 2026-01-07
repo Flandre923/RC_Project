@@ -1,22 +1,56 @@
+"""
+Celery tasks for external notification delivery.
+
+This module implements the core notification worker with the following features:
+    - Circuit breaker pattern for downstream service protection
+    - Exponential backoff retry strategy
+    - Dead letter queue (DLQ) for failed tasks
+    - Cold storage migration for overflow handling
+
+Usage:
+    >>> from notification_gateway.tasks import send_external_notification
+    >>> send_external_notification.delay(
+    ...     target_url="https://api.example.com/webhook",
+    ...     method="POST",
+    ...     headers={"Content-Type": "application/json"},
+    ...     body={"event": "test"},
+    ...     vendor_id="vendor_a"
+    ... )
+"""
+
 import json
 import random
+import time
+from typing import Any, Dict, Optional
 from urllib.parse import urlparse
 
 import httpx
-import time
 import redis
-from celery import Task, Celery
+from celery import Celery, Task
 from celery.utils.log import get_task_logger
 
-from notification_gateway.sql import SessionLocal, DeadLetterTask
+from notification_gateway.sql import DeadLetterTask, SessionLocal
 
 logger = get_task_logger(__name__)
 
-# 初始化 Celery，使用 Redis 作为 Broker 和 Backend
-app = Celery('notification_tasks', broker='redis://localhost:6379/0')
-redis_client = redis.StrictRedis(host='localhost', port=6379, db=1, decode_responses=True)
 
-# 状态常量
+# Celery application configuration
+# Uses Redis as both message broker and result backend
+CELERY_APP = Celery(
+    'notification_tasks',
+    broker='redis://localhost:6379/0',
+    backend='redis://localhost:6379/0'
+)
+
+# Redis client for direct operations (DLQ, circuit breaker state)
+REDIS_CLIENT = redis.StrictRedis(
+    host='localhost',
+    port=6379,
+    db=1,
+    decode_responses=True
+)
+
+# Circuit breaker state constants
 STATE_CLOSED = "CLOSED"
 STATE_OPEN = "OPEN"
 STATE_HALF_OPEN = "HALF_OPEN"
@@ -24,58 +58,144 @@ STATE_HALF_OPEN = "HALF_OPEN"
 
 class NotificationTask(Task):
     """
-    增强版任务基类：熔断 + 指数退避 + 死信队列 + 冷存储
+    Enhanced Celery task base class with resilience patterns.
+
+    This class extends Celery's base Task to provide:
+        - Circuit breaker protection against downstream failures
+        - Configurable retry with exponential backoff
+        - Dead letter queue management
+        - Automatic cold storage migration
+
+    Attributes:
+        FAILURE_THRESHOLD: Number of failures before opening circuit.
+        RECOVERY_TIMEOUT: Seconds to wait before attempting recovery.
+        DLQ_REDIS_KEY: Redis key for hot dead letter queue.
+        COLD_STORAGE_THRESHOLD: DLQ size threshold for cold storage migration.
+
+    Example:
+        >>> @CELERY_APP.task(
+        ...     base=NotificationTask,
+        ...     bind=True,
+        ...     max_retries=12
+        ... )
+        ... def my_task(self, *args, **kwargs):
+        ...     # Task logic here
+        ...     pass
     """
-    # 配置参数
+
+    # Configuration parameters
     FAILURE_THRESHOLD = 20
     RECOVERY_TIMEOUT = 300
     DLQ_REDIS_KEY = "dlq:failed_notifications"
-    COLD_STORAGE_THRESHOLD = 10000  # 触发冷存的阈值
+    COLD_STORAGE_THRESHOLD = 10000
 
-    def get_cb_keys(self, isolation_id):
+    def get_cb_keys(self, isolation_id: str) -> Dict[str, str]:
+        """
+        Generate Redis keys for circuit breaker state.
+
+        Args:
+            isolation_id: Unique identifier for the isolation context
+                (vendor_id or target URL hostname).
+
+        Returns:
+            Dict containing state, fails, and probe Redis keys.
+        """
         return {
-            "state": f"cb:state:{isolation_id}",  # 存储当前状态 (OPEN)
-            "fails": f"cb:fails:{isolation_id}",  # 失败计数器
-            "probe": f"cb:probe:{isolation_id}"  # 半开状态下的探测锁
+            "state": f"cb:state:{isolation_id}",
+            "fails": f"cb:fails:{isolation_id}",
+            "probe": f"cb:probe:{isolation_id}"
         }
 
-    def get_current_state(self, isolation_id):
+    def get_current_state(self, isolation_id: str) -> str:
+        """
+        Determine current circuit breaker state for an isolation context.
+
+        Args:
+            isolation_id: Unique identifier for the isolation context.
+
+        Returns:
+            Circuit breaker state: CLOSED, OPEN, or HALF_OPEN.
+        """
         keys = self.get_cb_keys(isolation_id)
-        # 如果 OPEN key 存在，说明处于熔断期
-        if redis_client.exists(keys["state"]):
+
+        # Check if circuit is open (Redis key exists)
+        if REDIS_CLIENT.exists(keys["state"]):
             return STATE_OPEN
 
-        # 如果没有 OPEN key，但失败次数达到了阈值，说明刚过冷却期，进入 HALF_OPEN
-        fails = int(redis_client.get(keys["fails"]) or 0)
+        # Check if failure threshold reached, enter half-open
+        fails = int(REDIS_CLIENT.get(keys["fails"]) or 0)
         if fails >= self.FAILURE_THRESHOLD:
             return STATE_HALF_OPEN
 
         return STATE_CLOSED
 
-    def get_isolation_id(self, kwargs):
+    def get_isolation_id(self, kwargs: Dict[str, Any]) -> str:
         """
-        核心逻辑：确定隔离维度。
-        优先使用显式指定的 vendor_id，否则使用 target_url 的域名。
-        """
-        if kwargs.get('vendor_id') and kwargs['vendor_id'] != 'default':
-            return kwargs['vendor_id']
+        Determine isolation context from task arguments.
 
+        Isolation is used to:
+            - Group tasks by vendor for circuit breaker tracking
+            - Enable targeted replay of failed tasks
+
+        Args:
+            kwargs: Task keyword arguments.
+
+        Returns:
+            Isolation identifier (vendor_id or hostname).
+        """
+        # Prefer explicit vendor_id
+        vendor_id = kwargs.get('vendor_id')
+        if vendor_id and vendor_id != 'default':
+            return vendor_id
+
+        # Fall back to URL hostname
         target_url = kwargs.get('target_url')
         if target_url:
             return urlparse(target_url).netloc
+
         return "unknown_host"
 
-    def is_circuit_open(self, isolation_id):
-        keys = self.get_cb_keys(isolation_id)
-        return redis_client.exists(keys["blocked"])
+    def on_failure(
+        self,
+        exc: Exception,
+        task_id: str,
+        args: tuple,
+        kwargs: Dict[str, Any],
+        einfo: Any
+    ) -> None:
+        """
+        Handle task failure after all retries exhausted.
 
-    def on_failure(self, exc, task_id, args, kwargs, einfo):
+        Args:
+            exc: The exception that caused the failure.
+            task_id: Celery task identifier.
+            args: Positional task arguments.
+            kwargs: Keyword task arguments.
+            einfo: Exception info traceback.
+        """
         if self.request.retries >= self.max_retries:
             self.handle_dead_letter(task_id, args, kwargs, str(exc))
 
-    def handle_dead_letter(self, task_id, args, kwargs, error_msg):
+    def handle_dead_letter(
+        self,
+        task_id: str,
+        args: tuple,
+        kwargs: Dict[str, Any],
+        error_msg: str
+    ) -> None:
         """
-        处理死信逻辑
+        Process a task that has exhausted all retries.
+
+        This method:
+            1. Checks DLQ capacity
+            2. Migrates to cold storage if needed
+            3. Sends alerting webhook notification
+
+        Args:
+            task_id: Celery task identifier.
+            args: Positional task arguments.
+            kwargs: Keyword task arguments.
+            error_msg: Error message from task failure.
         """
         payload = {
             "task_id": task_id,
@@ -87,25 +207,31 @@ class NotificationTask(Task):
         }
 
         try:
-            # 1. 检查 Redis DLQ 长度
-            dlq_len = redis_client.llen(self.DLQ_REDIS_KEY)
+            dlq_len = REDIS_CLIENT.llen(self.DLQ_REDIS_KEY)
 
             if dlq_len >= self.COLD_STORAGE_THRESHOLD:
-                # 2. 触发冷存储 (存入数据库)
+                # Migrate to PostgreSQL cold storage
                 self.move_to_cold_storage(payload)
-                logger.warning(f"DLQ full ({dlq_len}), task {task_id} moved to SQL Cold Storage.")
+                logger.warning(
+                    f"DLQ full ({dlq_len}), task {task_id} moved to SQL Cold Storage."
+                )
             else:
-                # 3. 存入 Redis DLQ
-                redis_client.lpush(self.DLQ_REDIS_KEY, json.dumps(payload))
+                # Store in Redis hot DLQ
+                REDIS_CLIENT.lpush(self.DLQ_REDIS_KEY, json.dumps(payload))
 
-            # 4. 发送告警
+            # Send alerting notification
             self.send_alert_webhook(payload)
 
         except Exception as e:
             logger.critical(f"CRITICAL: Failed to handle dead letter! Data loss risk: {e}")
 
-    def move_to_cold_storage(self, payload):
-        """将数据真正写入 PostgreSQL"""
+    def move_to_cold_storage(self, payload: Dict[str, Any]) -> None:
+        """
+        Persist dead letter task to PostgreSQL.
+
+        Args:
+            payload: Dead letter task payload.
+        """
         db = SessionLocal()
         try:
             new_task = DeadLetterTask(
@@ -123,105 +249,195 @@ class NotificationTask(Task):
         finally:
             db.close()
 
-    def send_alert_webhook(self, payload):
+    def send_alert_webhook(self, payload: Dict[str, Any]) -> None:
         """
-        触发 Webhook 告警（钉钉/飞书）
+        Send alerting notification via webhook.
+
+        Supports DingTalk, Feishu, and other webhook integrations.
+
+        Args:
+            payload: Dead letter task payload.
         """
         webhook_url = "https://oapi.dingtalk.com/robot/send?access_token=YOUR_TOKEN"
         msg = {
             "msgtype": "markdown",
             "markdown": {
                 "title": "任务彻底失败告警",
-                "text": f"### ❌ 外部通知任务失败\n"
-                        f"- **供应商**: {payload['vendor_id']}\n"
-                        f"- **任务ID**: {payload['task_id']}\n"
-                        f"- **错误原因**: {payload['error']}\n"
-                        f"- **状态**: 已进入死信队列，等待人工复苏。"
+                "text": (
+                    f"### 外部通知任务失败\n"
+                    f"- **供应商**: {payload['vendor_id']}\n"
+                    f"- **任务ID**: {payload['task_id']}\n"
+                    f"- **错误原因**: {payload['error']}\n"
+                    f"- **状态**: 已进入死信队列，等待人工复苏。"
+                )
             }
         }
+
         try:
             httpx.post(webhook_url, json=msg, timeout=2.0)
         except Exception as e:
             logger.error(f"Failed to send alert: {e}")
 
-    def __call__(self, *args, **kwargs):
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        """
+        Execute task with circuit breaker protection.
+
+        This method is called before task execution and implements
+        the circuit breaker state machine.
+
+        Args:
+            *args: Positional arguments for task execution.
+            **kwargs: Keyword arguments for task execution.
+
+        Returns:
+            Task execution result.
+        """
         isolation_id = self.get_isolation_id(kwargs)
         state = self.get_current_state(isolation_id)
         keys = self.get_cb_keys(isolation_id)
 
         if state == STATE_OPEN:
-            # 【状态：开启】直接快速失败，进入 Celery 等待队列
-            # 这里的 retry 不会请求外部 API，保护了 Worker 线程
+            # Circuit open: fail fast without external API call
             raise self.retry(countdown=self.RECOVERY_TIMEOUT)
 
         if state == STATE_HALF_OPEN:
-            # 【状态：半开】尝试获取探测权
-            # 使用 setnx 确保只有一个任务能去“探测”外部系统
-            if redis_client.set(keys["probe"], "lock", ex=30, nx=True):
-                logger.info(f"🧪 Circuit Half-Open: Probing {isolation_id}...")
-                # 拿到锁的任务会跳出 if，执行下方的 super().__call__ (即真正的 HTTP 请求)
+            # Circuit half-open: attempt single probe request
+            # Use SETNX to ensure only one task performs the probe
+            if REDIS_CLIENT.set(keys["probe"], "lock", ex=30, nx=True):
+                logger.info(f"Circuit Half-Open: Probing {isolation_id}...")
+                # Proceeding with actual request
                 pass
             else:
-                # 没拿到探测权的任务，继续等待
+                # Another task is probing, wait
                 raise self.retry(countdown=60)
 
-        return super(NotificationTask, self).__call__(*args, **kwargs)
+        return super().__call__(*args, **kwargs)
 
-    def record_success(self, isolation_id):
+    def record_success(self, isolation_id: str) -> None:
+        """
+        Record successful execution and close circuit.
+
+        Args:
+            isolation_id: Isolation context identifier.
+        """
         keys = self.get_cb_keys(isolation_id)
-        # 探测成功，彻底重置，回到 CLOSED 状态
-        redis_client.delete(keys["state"], keys["fails"], keys["probe"])
-        logger.info(f"✅ Circuit CLOSED for {isolation_id}. Recovery successful.")
+        REDIS_CLIENT.delete(keys["state"], keys["fails"], keys["probe"])
+        logger.info(f"Circuit CLOSED for {isolation_id}. Recovery successful.")
 
-    def record_failure(self, isolation_id):
+    def record_failure(self, isolation_id: str) -> None:
+        """
+        Record failure and potentially open circuit.
+
+        Args:
+            isolation_id: Isolation context identifier.
+        """
         keys = self.get_cb_keys(isolation_id)
-        fails = redis_client.incr(keys["fails"])
+        fails = REDIS_CLIENT.incr(keys["fails"])
 
-        # 无论是 CLOSED 状态下失败达到阈值，还是 HALF_OPEN 探测失败
-        # 都触发/延长 OPEN 状态
         if fails >= self.FAILURE_THRESHOLD:
-            # 设置 OPEN 状态的 TTL
-            redis_client.setex(keys["state"], self.RECOVERY_TIMEOUT, "is_open")
-            # 释放探测锁
-            redis_client.delete(keys["probe"])
-            logger.error(f"🚨 Circuit OPEN for {isolation_id}. Threshold reached.")
-@app.task(
+            # Open circuit for recovery timeout period
+            REDIS_CLIENT.setex(keys["state"], self.RECOVERY_TIMEOUT, "is_open")
+            REDIS_CLIENT.delete(keys["probe"])
+            logger.error(f"Circuit OPEN for {isolation_id}. Threshold reached.")
+
+
+# Task function decorated with NotificationTask base class
+@CELERY_APP.task(
     base=NotificationTask,
     bind=True,
     max_retries=12,
     name='send_external_notification'
 )
-def send_external_notification(self, target_url, method, headers, body, vendor_id='default'):
-    isolation_id = self.get_isolation_id({'target_url': target_url, 'vendor_id': vendor_id})
+def send_external_notification(
+    self: Task,
+    target_url: str,
+    method: str,
+    headers: Dict[str, str],
+    body: Dict[str, Any],
+    vendor_id: str = "default"
+) -> Dict[str, str]:
+    """
+    Send external HTTP notification with retry and circuit breaker support.
+
+    This task implements:
+        - HTTP request delivery to target URL
+        - Exponential backoff retry strategy
+        - Circuit breaker state tracking
+        - Task execution tracing in Redis
+
+    Args:
+        self: Bound task instance for Celery context access.
+        target_url: HTTP endpoint to send notification.
+        method: HTTP method (POST, PUT, GET, etc.).
+        headers: HTTP request headers.
+        body: HTTP request body payload.
+        vendor_id: Vendor/isolation identifier for grouping.
+
+    Returns:
+        Dict with status and target information on success.
+
+    Raises:
+        httpx.RequestError: Network-related errors.
+        httpx.HTTPStatusError: Non-2xx HTTP responses.
+
+    Example:
+        >>> send_external_notification.delay(
+        ...     target_url="https://hooks.example.com/webhook",
+        ...     method="POST",
+        ...     headers={"Authorization": "Bearer token"},
+        ...     body={"event": "user.created", "data": {"id": 123}},
+        ...     vendor_id="crm_system"
+        ... )
+    """
+    isolation_id = self.get_isolation_id({
+        'target_url': target_url,
+        'vendor_id': vendor_id
+    })
     job_id = self.request.id
+
+    # Record task trace in Redis for monitoring
     trace_data = {
         "status": "PROCESSING",
         "vendor_id": vendor_id,
         "retries": self.request.retries,
         "timestamp": time.time()
     }
-    redis_client.setex(f"task_trace:{job_id}", 86400, json.dumps(trace_data))
-
+    REDIS_CLIENT.setex(f"task_trace:{job_id}", 86400, json.dumps(trace_data))
 
     try:
         with httpx.Client(timeout=10.0) as client:
-            response = client.request(method=method, url=target_url, headers=headers, json=body)
+            response = client.request(
+                method=method,
+                url=target_url,
+                headers=headers,
+                json=body
+            )
+
             if 200 <= response.status_code < 300:
+                # Success: close circuit and clean up trace
                 self.record_success(isolation_id)
-                # --- 终态 A：成功，删除追踪 Key ---
-                redis_client.delete(f"task_trace:{job_id}")
+                REDIS_CLIENT.delete(f"task_trace:{job_id}")
                 return {"status": "success", "target": isolation_id}
-            else:
-                raise httpx.HTTPStatusError(f"Status {response.status_code}", request=None, response=response)
+
+            # Non-2xx response, treat as error for retry
+            raise httpx.HTTPStatusError(
+                f"Status {response.status_code}",
+                request=None,
+                response=response
+            )
+
     except (httpx.RequestError, httpx.HTTPStatusError) as exc:
+        # Update trace and record failure
         self.record_failure(isolation_id)
 
         trace_data["status"] = "RETRYING"
         trace_data["last_error"] = str(exc)
-        redis_client.setex(f"task_trace:{job_id}", 86400, json.dumps(trace_data))
+        REDIS_CLIENT.setex(f"task_trace:{job_id}", 86400, json.dumps(trace_data))
 
+        # Exponential backoff with jitter
         retry_delay = (2 ** self.request.retries) + random.randint(10, 60)
         raise self.retry(exc=exc, countdown=retry_delay)
-    finally:
-        redis_client.delete(f"task_trace:{job_id}")
 
+    finally:
+        # Always clean up trace data
+        REDIS_CLIENT.delete(f"task_trace:{job_id}")
