@@ -4,9 +4,9 @@ from fastapi import FastAPI, BackgroundTasks, HTTPException
 from pydantic import BaseModel, HttpUrl
 from typing import Optional, Dict, Any
 
-from sql import SessionLocal, DeadLetterTask
-from tasks import send_external_notification, redis_client, NotificationTask
-from tasks import app as celery_app
+from notification_gateway.sql import SessionLocal, DeadLetterTask
+from notification_gateway.tasks import send_external_notification, redis_client, NotificationTask
+from notification_gateway.tasks import app as celery_app
 import uuid
 
 app = FastAPI(title="Unity Notification Gateway")

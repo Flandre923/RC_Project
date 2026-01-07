@@ -8,7 +8,7 @@ import redis
 from celery import Task, Celery
 from celery.utils.log import get_task_logger
 
-from sql import SessionLocal, DeadLetterTask
+from notification_gateway.sql import SessionLocal, DeadLetterTask
 
 logger = get_task_logger(__name__)
 

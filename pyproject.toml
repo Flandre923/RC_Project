@@ -1,7 +1,7 @@
 [project]
-name = "pythonproject"
+name = "notification-gateway"
 version = "0.1.0"
-description = "Add your description here"
+description = "Unity Notification Gateway - FastAPI + Celery + Redis"
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
