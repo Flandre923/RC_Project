@@ -67,9 +67,9 @@ uv本身使用rust编写，有更好的性能和缓存库的特点。也支持�
 
 # 主要使用的的AI工具
 
-Claude Code （ MiniMax-2.1） 
-Unity
-GLM
-Gemini等。
+- Claude Code （ MiniMax-2.1） 
+- Unity
+- GLM
+- Gemini等。
 
 
